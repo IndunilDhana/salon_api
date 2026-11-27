@@ -8,11 +8,38 @@ use Illuminate\Support\Facades\DB;
 
 class NotificationStoreController extends Controller
 {
-    public function __invoke(Request $request, string $collection): JsonResponse
+    private function verifyStoreToken(Request $request): void
     {
         $token = config('notifications.store_token');
         abort_unless(is_string($token) && strlen($token) >= 32
             && hash_equals($token, (string) $request->header('X-Notification-Store-Token')), 403);
+    }
+
+    public function recipients(Request $request): JsonResponse
+    {
+        $this->verifyStoreToken($request);
+        $data = $request->validate([
+            'tenant' => ['required', 'string', 'max:64'],
+            'owners_only' => ['sometimes', 'boolean'],
+        ]);
+
+        $members = DB::connection('central')->table('memberships')
+            ->join('tenants', 'tenants.id', '=', 'memberships.tenant_id')
+            ->where('tenants.slug', $data['tenant']);
+        if ($data['owners_only'] ?? false) {
+            $members->join('tenant_roles', function ($join) {
+                $join->on('tenant_roles.id', '=', 'memberships.role_id')
+                    ->on('tenant_roles.tenant_id', '=', 'memberships.tenant_id');
+            })->where('tenant_roles.is_owner', true);
+        }
+
+        return response()->json(['data' => $members->pluck('memberships.user_id')])
+            ->header('Cache-Control', 'no-store');
+    }
+
+    public function __invoke(Request $request, string $collection): JsonResponse
+    {
+        $this->verifyStoreToken($request);
 
         $db = DB::connection('central');
         $records = $db->table('notification_records')->where('collection', $collection);

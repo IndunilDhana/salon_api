@@ -2,7 +2,10 @@
 
 namespace Tests\Feature;
 
+use App\Models\TenantRole;
+use App\Models\User;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class NotificationStoreTest extends TestCase
@@ -20,6 +23,29 @@ class NotificationStoreTest extends TestCase
         $this->getJson('/api/v1/internal/notification-store/subscriptions', [
             'X-Notification-Store-Token' => self::TOKEN,
         ])->assertForbidden();
+    }
+
+    public function test_recipients_use_current_business_memberships_and_owner_roles(): void
+    {
+        config(['notifications.store_token' => self::TOKEN]);
+        $headers = ['X-Notification-Store-Token' => self::TOKEN];
+        $url = '/api/v1/internal/notification-store/recipients?tenant=first-salon';
+        $owner = $this->registerOwner('first-owner@example.test', 'first-salon', false);
+        $this->registerOwner('other-owner@example.test', 'other-salon', false);
+        $tenant = $owner['tenants'][0]['id'];
+        $staff = User::factory()->create();
+        $role = TenantRole::create(['tenant_id' => $tenant, 'name' => 'Push Test Staff', 'permissions' => []]);
+        $staff->tenants()->attach($tenant, ['id' => (string) Str::uuid(), 'role_id' => $role->id, 'role' => $role->name]);
+
+        $this->getJson($url)->assertForbidden();
+        $this->getJson($url, $headers)->assertOk()
+            ->assertJsonPathCanonicalizing('data', [$owner['user']['id'], $staff->id]);
+        $this->getJson($url.'&owners_only=1', $headers)->assertOk()
+            ->assertExactJson(['data' => [$owner['user']['id']]]);
+
+        $staff->tenants()->detach($tenant);
+        $this->getJson($url, $headers)->assertOk()
+            ->assertExactJson(['data' => [$owner['user']['id']]]);
     }
 
     public function test_subscriptions_survive_reconnect_and_expired_sends_do_not_remove_renewals(): void
