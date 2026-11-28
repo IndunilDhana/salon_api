@@ -23,7 +23,7 @@ class OrderService
             $method = $data['payment_method'] ?? null;
             $this->validatePayment($status, $method);
             $ids = array_column($data['items'], 'catalog_item_id');
-            // Lock and re-read the current tenant's prices instead of trusting the browser.
+            // Lock and re-read active catalog items; use validated bill price overrides when supplied.
             $catalog = CatalogItem::whereIn('id', $ids)->where('active', true)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
             if ($catalog->count() !== count($ids)) {
                 throw ValidationException::withMessages(['items' => ['Choose active services or products from this business.']]);
@@ -32,12 +32,13 @@ class OrderService
             $subtotal = 0;
             foreach ($data['items'] as $item) {
                 $source = $catalog->get($item['catalog_item_id']);
-                $lineTotal = $source->price_minor * $item['quantity'];
+                $unitPriceMinor = (int) ($item['unit_price_minor'] ?? $source->price_minor);
+                $lineTotal = $unitPriceMinor * $item['quantity'];
                 $subtotal += $lineTotal;
                 if ($subtotal > self::MAX_TOTAL_MINOR) {
                     throw ValidationException::withMessages(['items' => ['The bill total exceeds the supported amount.']]);
                 }
-                $lines[] = ['catalog_item_id' => $source->id, 'name' => $source->name, 'type' => $source->type, 'quantity' => (int) $item['quantity'], 'unit_price_minor' => $source->price_minor, 'total_minor' => $lineTotal];
+                $lines[] = ['catalog_item_id' => $source->id, 'name' => $source->name, 'type' => $source->type, 'quantity' => (int) $item['quantity'], 'unit_price_minor' => $unitPriceMinor, 'total_minor' => $lineTotal];
             }
             $staffId = $data['staff_id'] ?? null;
             $staff = null;
