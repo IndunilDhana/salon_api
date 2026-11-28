@@ -5,6 +5,7 @@ namespace App\Modules\Platform\Subscriptions\Http\Controllers;
 use App\Http\Controllers\Controller;
 use App\Models\BusinessSubscription;
 use App\Models\SubscriptionRenewal;
+use App\Models\SubscriptionPlan;
 use App\Models\User;
 use App\Notifications\RenewalApprovedNotification;
 use App\Notifications\RenewalRejectedNotification;
@@ -22,7 +23,7 @@ class PlatformRenewalController extends Controller
         $this->authorize('viewAny', SubscriptionRenewal::class);
 
         $renewals = SubscriptionRenewal::query()
-            ->with(['tenant', 'subscription'])
+            ->with(['tenant', 'subscription', 'plan'])
             ->orderByDesc('created_at')
             ->get();
 
@@ -67,17 +68,39 @@ class PlatformRenewalController extends Controller
     private function approve(SubscriptionRenewal $renewal): void
     {
         $subscription = $renewal->subscription()->lockForUpdate()->firstOrFail();
+        $plan = SubscriptionPlan::query()->whereKey($renewal->plan_id ?? $subscription->plan_id)->first();
+        if (! $plan || ! $plan->active) {
+            throw ValidationException::withMessages([
+                'plan_id' => ['The selected package is no longer available.'],
+            ]);
+        }
         $now = CarbonImmutable::now('UTC');
 
-        $intervalMonths = ($subscription->billing_interval === 'year') ? 12 : 1;
+        $intervalMonths = ($plan->billing_interval === 'year') ? 12 : 1;
         $baseDate = ($renewal->type === 'early' && $subscription->current_period_end?->greaterThan($now))
             ? CarbonImmutable::instance($subscription->current_period_end)
             : $now;
 
         $newEnd = $baseDate->addMonthsNoOverflow($intervalMonths);
         $graceEnd = $newEnd->addDays(7);
+        $activeBranches = max(1, (int) ($subscription->active_branches_count ?? 1));
+        $includedBranches = (int) ($plan->included_branches ?? 1);
+        $pricePerExtraBranch = (int) ($plan->price_per_additional_branch_minor ?? 0);
+        $extraBranches = max(0, $activeBranches - $includedBranches);
+        $additionalBranchFee = $extraBranches * $pricePerExtraBranch;
 
         $subscription->update([
+            'plan_id' => $plan->id,
+            'plan_name' => $plan->name,
+            'base_price_minor' => $plan->price_minor,
+            'included_branches' => $includedBranches,
+            'price_per_additional_branch_minor' => $pricePerExtraBranch,
+            'active_branches_count' => $activeBranches,
+            'additional_branch_fee_minor' => $additionalBranchFee,
+            'price_minor' => (int) $plan->price_minor + $additionalBranchFee,
+            'currency' => $plan->currency,
+            'billing_interval' => $plan->billing_interval,
+            'features' => $plan->features,
             'status' => 'active',
             'current_period_start' => $now,
             'current_period_end' => $newEnd,

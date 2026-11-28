@@ -34,6 +34,11 @@ class SubscriptionRenewal extends Model
         return $this->belongsTo(BusinessSubscription::class);
     }
 
+    public function plan(): BelongsTo
+    {
+        return $this->belongsTo(SubscriptionPlan::class);
+    }
+
     public function submittedBy(): BelongsTo
     {
         return $this->belongsTo(User::class, 'submitted_by_user_id');

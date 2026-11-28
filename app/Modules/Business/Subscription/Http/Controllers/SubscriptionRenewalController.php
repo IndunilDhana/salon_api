@@ -5,6 +5,7 @@ namespace App\Modules\Business\Subscription\Http\Controllers;
 use App\Http\Controllers\Controller;
 use App\Infrastructure\Tenancy\TenantContext;
 use App\Models\SubscriptionRenewal;
+use App\Models\SubscriptionPlan;
 use App\Models\User;
 use App\Notifications\RenewalSubmittedNotification;
 use App\Modules\Business\Subscription\Http\Requests\StoreSubscriptionRenewalRequest;
@@ -23,6 +24,7 @@ class SubscriptionRenewalController extends Controller
 
         $renewals = SubscriptionRenewal::query()
             ->where('tenant_id', $tenant->id)
+            ->with('plan')
             ->orderByDesc('created_at')
             ->get();
 
@@ -51,11 +53,27 @@ class SubscriptionRenewalController extends Controller
             ]);
         }
 
-        $renewal = DB::transaction(function () use ($request, $tenant, $subscription) {
+        $plan = SubscriptionPlan::query()->whereKey($request->validated('plan_id'))->where('active', true)->first();
+        if (! $plan) {
+            throw ValidationException::withMessages([
+                'plan_id' => ['Choose an active subscription package.'],
+            ]);
+        }
+        $activeBranches = max(1, (int) ($subscription->active_branches_count ?? 1));
+        $extraBranches = max(0, $activeBranches - (int) ($plan->included_branches ?? 1));
+        $expectedAmount = (int) $plan->price_minor + $extraBranches * (int) ($plan->price_per_additional_branch_minor ?? 0);
+        if ((int) $request->validated('amount_minor') !== $expectedAmount) {
+            throw ValidationException::withMessages([
+                'amount_minor' => ['The renewal amount must match the selected package and active branches.'],
+            ]);
+        }
+
+        $renewal = DB::transaction(function () use ($request, $tenant, $subscription, $plan) {
             $proofUrl = $request->validated('proof_url');
             $data = [
                 'tenant_id' => $tenant->id,
                 'subscription_id' => $subscription->id,
+                'plan_id' => $plan->id,
                 'payment_method' => $request->validated('payment_method'),
                 'amount_minor' => (int) $request->validated('amount_minor'),
                 'reference' => trim((string) $request->validated('reference')),

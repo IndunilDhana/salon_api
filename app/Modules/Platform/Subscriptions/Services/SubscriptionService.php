@@ -57,7 +57,7 @@ class SubscriptionService implements SubscriptionManagerInterface
         }
         $now = CarbonImmutable::now('UTC');
         $graceEnd = $subscription->grace_period_ends_at
-            ?? ($subscription->plan_id || $subscription->price_minor > 0
+            ?? ($subscription->status !== 'cancelled'
                 ? $subscription->current_period_end->addDays(7)
                 : null);
         $inGrace = $graceEnd && $subscription->current_period_end->lessThanOrEqualTo($now) && $now->lessThanOrEqualTo($graceEnd);
@@ -68,6 +68,7 @@ class SubscriptionService implements SubscriptionManagerInterface
             default => $subscription->status,
         };
         $allowed = in_array($status, ['trialing', 'active', 'grace_period'], true) && $subscription->current_period_start->lessThanOrEqualTo($now);
+        $remainingUntil = $status === 'grace_period' ? $graceEnd : $subscription->current_period_end;
 
         return [
             ...$subscription->only(['id', 'tenant_id', 'plan_id', 'plan_name', 'price_minor', 'currency', 'billing_interval', 'features']),
@@ -82,10 +83,12 @@ class SubscriptionService implements SubscriptionManagerInterface
             'trial_ends_at' => $subscription->trial_ends_at->toISOString(),
             'current_period_start' => $subscription->current_period_start->toISOString(),
             'current_period_end' => $subscription->current_period_end->toISOString(),
-            'grace_period_ends_at' => $subscription->grace_period_ends_at?->toISOString(),
+            'grace_period_ends_at' => $graceEnd?->toISOString(),
             'cancelled_at' => $subscription->cancelled_at?->toISOString(),
             'access_allowed' => $allowed,
-            'days_remaining' => $allowed ? (int) ceil($now->diffInSeconds($subscription->current_period_end) / 86400) : 0,
+            'days_remaining' => $allowed && $remainingUntil
+                ? max(0, (int) ceil($now->diffInSeconds($remainingUntil) / 86400))
+                : 0,
         ];
     }
 
