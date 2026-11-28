@@ -9,6 +9,8 @@ use App\Models\User;
 use App\Modules\Business\Access\RoleCatalog;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -161,8 +163,39 @@ class StaffController extends Controller
         }
 
         $staff = Staff::create($data);
+        $this->recordJobTitleSuggestion($staff->job_title);
 
-        return response()->json(['data' => $staff], 201);
+        $loginEmailSent = false;
+        if ($user) {
+            try {
+                $businessName = $context->tenant?->name ?: config('app.name');
+                $loginUrl = rtrim((string) config('app.frontend_url'), '/') . '/login';
+                Mail::raw(
+                    "Hello {$user->name},\n\n"
+                    . "Your team login for {$businessName} is ready.\n\n"
+                    . "Email: {$user->email}\n"
+                    . "Password: {$password}\n\n"
+                    . "Sign in here: {$loginUrl}\n\n"
+                    . "For your security, change this password after signing in.",
+                    function ($message) use ($user, $businessName) {
+                        $message->to($user->email)
+                            ->subject("Your {$businessName} team login details");
+                    }
+                );
+                $loginEmailSent = true;
+            } catch (\Throwable $exception) {
+                Log::error('Failed to send team member login email.', [
+                    'user_id' => $user->id,
+                    'staff_id' => $staff->id,
+                    'exception' => $exception->getMessage(),
+                ]);
+            }
+        }
+
+        return response()->json([
+            'data' => $staff,
+            'login_email_sent' => $user ? $loginEmailSent : null,
+        ], 201);
     }
 
     public function updateStaff(Request $request, string $id)
@@ -212,8 +245,29 @@ class StaffController extends Controller
             }
         }
 
+        $previousJobTitle = $staff->job_title;
         $staff->update($data);
+        if ($staff->job_title !== $previousJobTitle) {
+            $this->recordJobTitleSuggestion($staff->job_title);
+        }
 
         return ['data' => $staff->fresh()];
+    }
+
+    private function recordJobTitleSuggestion(string $name): void
+    {
+        $normalizedName = Str::lower(trim($name));
+        $now = now();
+        $suggestions = DB::connection('central')->table('catalog_suggestions');
+        $suggestions->insertOrIgnore([
+            'type' => 'job_title',
+            'name' => trim($name),
+            'normalized_name' => $normalizedName,
+            'usage_count' => 0,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+        $suggestions->where('type', 'job_title')->where('normalized_name', $normalizedName)
+            ->increment('usage_count', 1, ['name' => trim($name), 'updated_at' => $now]);
     }
 }

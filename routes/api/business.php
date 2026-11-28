@@ -24,6 +24,7 @@ Route::middleware('tenant')->group(function () {
     Route::post('subscription/renewal', [SubscriptionRenewalController::class, 'store']);
     Route::middleware('branch_setup')->group(function () {
         Route::get('catalog', [CatalogController::class, 'index'])->middleware(['permission:catalog.view', 'subscription:catalog']);
+        Route::get('catalog/suggestions', [CatalogController::class, 'suggestions'])->middleware(['permission:catalog.view|catalog.manage|staff.view|staff.manage', 'subscription']);
         Route::post('catalog', [CatalogController::class, 'store'])->middleware(['permission:catalog.manage', 'subscription:catalog']);
         Route::patch('catalog/{id}', [CatalogController::class, 'update'])->middleware(['permission:catalog.manage', 'subscription:catalog']);
         Route::get('orders', [OrderController::class, 'index'])->middleware(['permission:orders.view', 'subscription:orders']);
