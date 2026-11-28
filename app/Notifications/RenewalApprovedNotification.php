@@ -26,7 +26,9 @@ class RenewalApprovedNotification extends Notification
             'renewal_id' => $this->renewal->id,
             'tenant_id' => $this->renewal->tenant_id,
             'status' => $this->renewal->status,
-            'message' => 'Your subscription renewal request was approved. Access has been restored and the subscription period was extended.',
+            'message' => $this->renewal->purpose === 'branch_addition'
+                ? 'Your additional branch payment was approved. The current subscription expiry date is unchanged.'
+                : 'Your subscription renewal request was approved. Access has been restored and the subscription period was extended.',
         ];
     }
 }

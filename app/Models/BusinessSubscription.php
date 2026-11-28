@@ -20,6 +20,7 @@ class BusinessSubscription extends Model
             'included_branches' => 'integer',
             'price_per_additional_branch_minor' => 'integer',
             'active_branches_count' => 'integer',
+            'paid_additional_branches' => 'integer',
             'base_price_minor' => 'integer',
             'additional_branch_fee_minor' => 'integer',
             'features' => 'array',

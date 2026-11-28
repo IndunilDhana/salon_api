@@ -26,7 +26,9 @@ class RenewalRejectedNotification extends Notification
             'renewal_id' => $this->renewal->id,
             'tenant_id' => $this->renewal->tenant_id,
             'status' => $this->renewal->status,
-            'message' => 'Your subscription renewal request was rejected and access remains limited until the next review.',
+            'message' => $this->renewal->purpose === 'branch_addition'
+                ? 'Your additional branch payment was rejected. The branch fee remains unpaid and will be included in your next package renewal.'
+                : 'Your subscription renewal request was rejected and access remains limited until the next review.',
         ];
     }
 }

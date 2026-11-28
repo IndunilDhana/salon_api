@@ -18,6 +18,7 @@ class SubscriptionRenewal extends Model
     {
         return [
             'amount_minor' => 'integer',
+            'branch_count' => 'integer',
             'reviewed_at' => 'immutable_datetime',
             'created_at' => 'immutable_datetime',
             'updated_at' => 'immutable_datetime',

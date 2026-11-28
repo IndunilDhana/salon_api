@@ -18,6 +18,7 @@ class StoreSubscriptionRenewalRequest extends FormRequest
             'payment_method' => ['required', Rule::in(['bank_transfer', 'online_transfer'])],
             'amount_minor' => ['required', 'integer', 'min:1'],
             'plan_id' => ['required', 'uuid'],
+            'purpose' => ['nullable', Rule::in(['subscription', 'branch_addition'])],
             'reference' => ['required', 'string', 'max:255'],
             'notes' => ['nullable', 'string', 'max:10000'],
             'type' => ['nullable', Rule::in(['early', 'late'])],

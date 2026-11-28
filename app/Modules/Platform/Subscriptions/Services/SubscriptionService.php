@@ -63,12 +63,13 @@ class SubscriptionService implements SubscriptionManagerInterface
         $inGrace = $graceEnd && $subscription->current_period_end->lessThanOrEqualTo($now) && $now->lessThanOrEqualTo($graceEnd);
         $status = match (true) {
             $subscription->status === 'cancelled' => 'cancelled',
+            $subscription->status === 'pending_renewal' => 'pending_renewal',
             $inGrace => 'grace_period',
             $subscription->current_period_end->lessThanOrEqualTo($now) => 'expired',
             default => $subscription->status,
         };
-        $allowed = in_array($status, ['trialing', 'active', 'grace_period'], true) && $subscription->current_period_start->lessThanOrEqualTo($now);
-        $remainingUntil = $status === 'grace_period' ? $graceEnd : $subscription->current_period_end;
+        $allowed = in_array($status, ['trialing', 'active', 'grace_period', 'pending_renewal'], true) && $subscription->current_period_start->lessThanOrEqualTo($now);
+        $remainingUntil = in_array($status, ['grace_period', 'pending_renewal'], true) ? $graceEnd : $subscription->current_period_end;
 
         return [
             ...$subscription->only(['id', 'tenant_id', 'plan_id', 'plan_name', 'price_minor', 'currency', 'billing_interval', 'features']),
@@ -77,6 +78,7 @@ class SubscriptionService implements SubscriptionManagerInterface
             'active_branches_count' => $subscription->active_branches_count ?? 1,
             'base_price_minor' => $subscription->base_price_minor ?? $subscription->price_minor,
             'additional_branch_fee_minor' => $subscription->additional_branch_fee_minor ?? 0,
+            'paid_additional_branches' => $subscription->paid_additional_branches ?? 0,
             'total_price_minor' => $subscription->price_minor,
             'status' => $status,
             'trial_starts_at' => $subscription->trial_starts_at->toISOString(),
@@ -110,17 +112,21 @@ class SubscriptionService implements SubscriptionManagerInterface
             $extra = max(0, $activeBranchesCount - $included);
             $additionalFee = $extra * $pricePerExtra;
             $basePrice = (int) ($subscription->base_price_minor ?? $subscription->price_minor);
-            $totalPrice = $basePrice + $additionalFee;
+            $intervalMultiplier = $subscription->billing_interval === 'year' ? 12 : 1;
+            $totalPrice = $basePrice + $additionalFee * $intervalMultiplier;
+            $paidAdditionalBranches = min((int) ($subscription->paid_additional_branches ?? 0), $extra);
 
             if (
                 $subscription->active_branches_count !== $activeBranchesCount ||
                 $subscription->additional_branch_fee_minor !== $additionalFee ||
                 $subscription->price_minor !== $totalPrice
+                || $subscription->paid_additional_branches !== $paidAdditionalBranches
             ) {
                 $subscription->update([
                     'active_branches_count' => $activeBranchesCount,
                     'additional_branch_fee_minor' => $additionalFee,
                     'price_minor' => $totalPrice,
+                    'paid_additional_branches' => $paidAdditionalBranches,
                 ]);
                 $this->record($subscription, 'dynamic_price_updated', $actorId);
             }
@@ -160,7 +166,8 @@ class SubscriptionService implements SubscriptionManagerInterface
             $pricePerExtra = (int) ($plan->price_per_additional_branch_minor ?? 0);
             $extra = max(0, $activeBranchesCount - $included);
             $additionalFee = $extra * $pricePerExtra;
-            $totalPrice = (int) $plan->price_minor + $additionalFee;
+            $intervalMultiplier = $plan->billing_interval === 'year' ? 12 : 1;
+            $totalPrice = (int) $plan->price_minor + $additionalFee * $intervalMultiplier;
 
             $subscription->update([
                 'plan_id' => $plan->id,
@@ -170,6 +177,7 @@ class SubscriptionService implements SubscriptionManagerInterface
                 'included_branches' => $included,
                 'price_per_additional_branch_minor' => $pricePerExtra,
                 'active_branches_count' => $activeBranchesCount,
+                'paid_additional_branches' => $extra,
                 'additional_branch_fee_minor' => $additionalFee,
                 'price_minor' => $totalPrice,
                 'currency' => $plan->currency,

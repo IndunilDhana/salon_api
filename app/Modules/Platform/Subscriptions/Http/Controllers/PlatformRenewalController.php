@@ -76,20 +76,38 @@ class PlatformRenewalController extends Controller
         }
         $now = CarbonImmutable::now('UTC');
 
-        $intervalMonths = ($plan->billing_interval === 'year') ? 12 : 1;
-        $baseDate = ($renewal->type === 'early' && $subscription->current_period_end?->greaterThan($now))
-            ? CarbonImmutable::instance($subscription->current_period_end)
-            : $now;
+        if ($renewal->purpose === 'branch_addition') {
+            $extraBranches = max(0,
+                (int) ($subscription->active_branches_count ?? 1)
+                - (int) ($subscription->included_branches ?? 1),
+            );
+            $periodStillActive = $subscription->current_period_end->greaterThan($now);
+            $paidBranches = $periodStillActive
+                ? min($extraBranches, (int) ($subscription->paid_additional_branches ?? 0) + (int) ($renewal->branch_count ?? 0))
+                : (int) ($subscription->paid_additional_branches ?? 0);
 
-        $newEnd = $baseDate->addMonthsNoOverflow($intervalMonths);
-        $graceEnd = $newEnd->addDays(7);
-        $activeBranches = max(1, (int) ($subscription->active_branches_count ?? 1));
-        $includedBranches = (int) ($plan->included_branches ?? 1);
-        $pricePerExtraBranch = (int) ($plan->price_per_additional_branch_minor ?? 0);
-        $extraBranches = max(0, $activeBranches - $includedBranches);
-        $additionalBranchFee = $extraBranches * $pricePerExtraBranch;
+            $subscription->update([
+                'status' => $this->periodStatus($subscription, $now, $renewal->previous_subscription_status),
+                'paid_additional_branches' => $paidBranches,
+                'access_allowed' => $periodStillActive || $now->lessThanOrEqualTo($subscription->grace_period_ends_at),
+            ]);
+        } else {
 
-        $subscription->update([
+            $intervalMonths = ($plan->billing_interval === 'year') ? 12 : 1;
+            $baseDate = ($renewal->type === 'early' && $subscription->current_period_end?->greaterThan($now))
+                ? CarbonImmutable::instance($subscription->current_period_end)
+                : $now;
+
+            $newEnd = $baseDate->addMonthsNoOverflow($intervalMonths);
+            $graceEnd = $newEnd->addDays(7);
+            $activeBranches = max(1, (int) ($subscription->active_branches_count ?? 1));
+            $includedBranches = (int) ($plan->included_branches ?? 1);
+            $pricePerExtraBranch = (int) ($plan->price_per_additional_branch_minor ?? 0);
+            $extraBranches = max(0, $activeBranches - $includedBranches);
+            $additionalBranchFee = $extraBranches * $pricePerExtraBranch;
+            $intervalMultiplier = $plan->billing_interval === 'year' ? 12 : 1;
+
+            $subscription->update([
             'plan_id' => $plan->id,
             'plan_name' => $plan->name,
             'base_price_minor' => $plan->price_minor,
@@ -97,7 +115,8 @@ class PlatformRenewalController extends Controller
             'price_per_additional_branch_minor' => $pricePerExtraBranch,
             'active_branches_count' => $activeBranches,
             'additional_branch_fee_minor' => $additionalBranchFee,
-            'price_minor' => (int) $plan->price_minor + $additionalBranchFee,
+            'paid_additional_branches' => $extraBranches,
+            'price_minor' => (int) $plan->price_minor + $additionalBranchFee * $intervalMultiplier,
             'currency' => $plan->currency,
             'billing_interval' => $plan->billing_interval,
             'features' => $plan->features,
@@ -106,9 +125,8 @@ class PlatformRenewalController extends Controller
             'current_period_end' => $newEnd,
             'grace_period_ends_at' => $graceEnd,
             'access_allowed' => true,
-        ]);
-
-        $renewal->subscription()->update(['status' => 'active']);
+            ]);
+        }
 
         $ownerIds = DB::connection('central')
             ->table('memberships')
@@ -128,8 +146,11 @@ class PlatformRenewalController extends Controller
         $now = CarbonImmutable::now('UTC');
         $subscription = $renewal->subscription;
         if ($subscription) {
-            $isGrace = $subscription->grace_period_ends_at && $now->lessThanOrEqualTo($subscription->grace_period_ends_at);
-            $subscription->update(['status' => $isGrace ? 'grace_period' : 'expired']);
+            $subscription->update([
+                'status' => $this->periodStatus($subscription, $now, $renewal->previous_subscription_status),
+                'access_allowed' => $subscription->grace_period_ends_at
+                    && $now->lessThanOrEqualTo($subscription->grace_period_ends_at),
+            ]);
         }
 
         $ownerIds = DB::connection('central')
@@ -143,5 +164,16 @@ class PlatformRenewalController extends Controller
             ->pluck('memberships.user_id');
 
         User::whereIn('id', $ownerIds)->get()->each(fn (User $user) => $user->notify(new RenewalRejectedNotification($renewal->fresh())));
+    }
+
+    private function periodStatus(BusinessSubscription $subscription, CarbonImmutable $now, ?string $previousStatus): string
+    {
+        if ($subscription->current_period_end->greaterThan($now)) {
+            return in_array($previousStatus, ['trialing', 'active'], true) ? $previousStatus : 'active';
+        }
+        if ($subscription->grace_period_ends_at && $now->lessThanOrEqualTo($subscription->grace_period_ends_at)) {
+            return 'grace_period';
+        }
+        return 'expired';
     }
 }
