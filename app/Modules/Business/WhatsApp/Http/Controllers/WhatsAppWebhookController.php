@@ -44,11 +44,36 @@ class WhatsAppWebhookController extends Controller
                 $value = $change['value'] ?? [];
                 $phoneNumberId = (string) data_get($value, 'metadata.phone_number_id', '');
                 if ($phoneNumberId === '') {
+                    if (($change['field'] ?? '') === 'account_update') {
+                        $wabaId = (string) data_get($value, 'waba_info.waba_id', '');
+                        if ($wabaId !== '') {
+                            $accountSettings = DB::connection('central')->table('business_whatsapp_settings')->where('waba_id', $wabaId);
+                            $accountSettings->update(['last_webhook_received_at' => now(), 'updated_at' => now()]);
+                            if (data_get($value, 'event') === 'PARTNER_REMOVED') {
+                                $accountSettings->update(['enabled' => false, 'connection_status' => 'reauthorization_required', 'is_webhook_subscribed' => false, 'updated_at' => now()]);
+                            }
+                        }
+                    }
                     continue;
                 }
                 $settings = DB::connection('central')->table('business_whatsapp_settings')
-                    ->where('phone_number_id', $phoneNumberId)->where('enabled', true)->first();
+                    ->where('phone_number_id', $phoneNumberId)->first();
                 if (! $settings) {
+                    continue;
+                }
+                DB::connection('central')->table('business_whatsapp_settings')->where('id', $settings->id)->update([
+                    'last_webhook_received_at' => now(),
+                    'updated_at' => now(),
+                ]);
+                if ($settings->token_expires_at && now()->greaterThanOrEqualTo($settings->token_expires_at)) {
+                    DB::connection('central')->table('business_whatsapp_settings')->where('id', $settings->id)->update([
+                        'enabled' => false,
+                        'connection_status' => 'reauthorization_required',
+                        'updated_at' => now(),
+                    ]);
+                    continue;
+                }
+                if (! $settings->enabled || ($settings->connection_status ?? 'connected') !== 'connected') {
                     continue;
                 }
                 foreach (($value['messages'] ?? []) as $message) {
@@ -366,6 +391,14 @@ class WhatsAppWebhookController extends Controller
             );
             if (! $response->successful()) {
                 Log::warning('WhatsApp message send failed.', ['status' => $response->status(), 'response' => $response->json()]);
+                if ($response->status() === 401 || (int) data_get($response->json(), 'error.code') === 190) {
+                    DB::connection('central')->table('business_whatsapp_settings')
+                        ->where('phone_number_id', $settings->phone_number_id)->update([
+                            'enabled' => false,
+                            'connection_status' => 'reauthorization_required',
+                            'updated_at' => now(),
+                        ]);
+                }
             }
         } catch (Throwable $exception) {
             Log::error('WhatsApp message send exception.', ['exception' => $exception->getMessage()]);

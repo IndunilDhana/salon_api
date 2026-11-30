@@ -13,6 +13,7 @@ use App\Modules\Business\Subscription\Http\Controllers\BusinessSubscriptionContr
 use App\Modules\Business\Subscription\Http\Controllers\SubscriptionRenewalController;
 use App\Modules\Business\Team\Http\Controllers\StaffController;
 use App\Modules\Business\WhatsApp\Http\Controllers\WhatsAppBookingSettingsController;
+use App\Modules\Business\WhatsApp\Http\Controllers\WhatsAppEmbeddedSignupController;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware('tenant')->group(function () {
@@ -26,6 +27,11 @@ Route::middleware('tenant')->group(function () {
     Route::middleware(['permission:access.manage', 'subscription'])->prefix('whatsapp-booking')->group(function () {
         Route::get('settings', [WhatsAppBookingSettingsController::class, 'show']);
         Route::put('settings', [WhatsAppBookingSettingsController::class, 'update']);
+        Route::get('config', [WhatsAppEmbeddedSignupController::class, 'config']);
+        Route::post('signup-session', [WhatsAppEmbeddedSignupController::class, 'start'])->middleware('throttle:10,1');
+        Route::post('connect', [WhatsAppEmbeddedSignupController::class, 'connect'])->middleware('throttle:10,1');
+        Route::get('status', [WhatsAppEmbeddedSignupController::class, 'status']);
+        Route::post('disconnect', [WhatsAppEmbeddedSignupController::class, 'disconnect']);
     });
     Route::middleware('branch_setup')->group(function () {
         Route::get('catalog', [CatalogController::class, 'index'])->middleware(['permission:catalog.view', 'subscription:catalog']);
