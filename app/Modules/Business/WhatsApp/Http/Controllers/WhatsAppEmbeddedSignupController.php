@@ -18,12 +18,30 @@ class WhatsAppEmbeddedSignupController extends Controller
 {
     public function config(): array
     {
+        $mode = (string) config('whatsapp.mode', 'embedded_signup');
+        $tenant = Tenant::find(app(TenantContext::class)->id());
+        $singleTenantConfigured = filled(config('whatsapp.single_tenant_slug'));
+        $singleTenantAssigned = $singleTenantConfigured
+            && $tenant?->slug === config('whatsapp.single_tenant_slug');
+        $baseReady = filled(config('whatsapp.app_id'))
+            && filled(config('whatsapp.app_secret'))
+            && filled(config('whatsapp.webhook_verify_token'));
+        $ready = $mode === 'single'
+            ? $baseReady
+                && filled(config('whatsapp.waba_id'))
+                && filled(config('whatsapp.phone_number_id'))
+                && filled(config('whatsapp.access_token'))
+                && $singleTenantAssigned
+            : $baseReady && filled(config('whatsapp.config_id'));
+
         return ['data' => [
-            'app_id' => config('whatsapp.app_id'),
-            'config_id' => config('whatsapp.config_id'),
+            'mode' => $mode === 'single' ? 'single' : 'embedded_signup',
+            'app_id' => $mode === 'single' ? null : config('whatsapp.app_id'),
+            'config_id' => $mode === 'single' ? null : config('whatsapp.config_id'),
             'graph_api_version' => config('whatsapp.graph_api_version', 'v27.0'),
-            'ready' => filled(config('whatsapp.app_id')) && filled(config('whatsapp.config_id'))
-                && filled(config('whatsapp.app_secret')) && filled(config('whatsapp.webhook_verify_token')),
+            'single_tenant_configured' => $mode === 'single' && $singleTenantConfigured,
+            'single_tenant_assigned' => $mode === 'single' && $singleTenantAssigned,
+            'ready' => $ready,
         ]];
     }
 
@@ -51,12 +69,17 @@ class WhatsAppEmbeddedSignupController extends Controller
 
     public function connect(Request $request): array
     {
+        if (config('whatsapp.mode', 'embedded_signup') === 'single') {
+            return $this->connectConfiguredAccount();
+        }
+
         $tenantId = app(TenantContext::class)->id();
         abort_unless($tenantId, 403, 'A salon must be selected.');
         $data = $request->validate([
             'code' => ['required', 'string', 'min:10', 'max:4096'],
             'waba_id' => ['required', 'string', 'regex:/^\d{5,40}$/'],
             'phone_number_id' => ['required', 'string', 'regex:/^\d{5,40}$/'],
+            'expected_phone_number' => ['required', 'string', 'regex:/^\+[1-9]\d{7,14}$/'],
             'signup_session' => ['required', 'uuid'],
             'flow_type' => ['required', 'in:FINISH,FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING'],
             'registration_pin' => ['nullable', 'string', 'regex:/^\d{6}$/'],
@@ -93,6 +116,10 @@ class WhatsAppEmbeddedSignupController extends Controller
             if (! $phone) {
                 abort(422, 'The selected phone number does not belong to the authorized WhatsApp account.');
             }
+            $expectedPhone = preg_replace('/\D+/', '', $data['expected_phone_number']);
+            $connectedPhone = preg_replace('/\D+/', '', (string) ($phone['display_phone_number'] ?? ''));
+            abort_unless($connectedPhone !== '' && hash_equals($expectedPhone, $connectedPhone), 422,
+                'The WhatsApp number you entered does not match the number selected in Meta.');
 
             $connectionType = $data['flow_type'] === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING'
                 || ! empty($phone['is_on_biz_app'])
@@ -173,6 +200,100 @@ class WhatsAppEmbeddedSignupController extends Controller
                 'exception' => $exception->getMessage(),
             ]);
             abort(422, 'Meta could not finish connecting this WhatsApp account. Check its permissions and try again.');
+        }
+    }
+
+    private function connectConfiguredAccount(): array
+    {
+        $tenantId = app(TenantContext::class)->id();
+        $tenant = Tenant::find($tenantId);
+        $configuredSlug = (string) config('whatsapp.single_tenant_slug');
+        abort_unless($tenant && $configuredSlug !== '' && hash_equals($configuredSlug, (string) $tenant->slug), 403,
+            'The configured WhatsApp number is not assigned to this salon.');
+        abort_unless($this->config()['data']['ready'], 503,
+            'The business-owned WhatsApp Cloud API settings are incomplete.');
+
+        $wabaId = (string) config('whatsapp.waba_id');
+        $phoneNumberId = (string) config('whatsapp.phone_number_id');
+        $accessToken = (string) config('whatsapp.access_token');
+        abort_unless(preg_match('/^\d{5,40}$/', $wabaId) && preg_match('/^\d{5,40}$/', $phoneNumberId), 503,
+            'The configured WhatsApp account and phone number IDs are invalid.');
+
+        $base = 'https://graph.facebook.com/' . config('whatsapp.graph_api_version', 'v27.0');
+        try {
+            $phone = $this->findPhone($base, $accessToken, $wabaId, $phoneNumberId);
+            if (! $phone) {
+                abort(422, 'The configured phone number does not belong to the configured WhatsApp account.');
+            }
+            if (($phone['platform_type'] ?? null) !== 'CLOUD_API') {
+                abort(422, 'Register this phone number for WhatsApp Cloud API in Meta before connecting it.');
+            }
+
+            $subscription = Http::withToken($accessToken)->acceptJson()->timeout(20)
+                ->post($base . '/' . $wabaId . '/subscribed_apps')->throw()->json();
+            if (($subscription['success'] ?? false) !== true) {
+                throw new RuntimeException('Meta did not confirm webhook subscription.');
+            }
+
+            $apps = Http::withToken($accessToken)->acceptJson()->timeout(20)
+                ->get($base . '/' . $wabaId . '/subscribed_apps')->throw()->json('data', []);
+            $appId = (string) config('whatsapp.app_id');
+            $subscribed = collect($apps)->contains(fn ($app) =>
+                (string) data_get($app, 'whatsapp_business_api_data.id', data_get($app, 'id')) === $appId
+            );
+            if (! $subscribed) {
+                throw new RuntimeException('The app subscription could not be verified with Meta.');
+            }
+
+            $now = now();
+            $row = [
+                'tenant_id' => $tenantId,
+                'waba_id' => $wabaId,
+                'phone_number_id' => $phoneNumberId,
+                'phone_number' => $phone['display_phone_number'] ?? null,
+                'access_token' => Crypt::encryptString($accessToken),
+                'token_expires_at' => null,
+                'connection_type' => 'cloud_api',
+                'connection_status' => 'connected',
+                'is_webhook_subscribed' => true,
+                'enabled' => false,
+                'connected_at' => $now,
+                'updated_at' => $now,
+            ];
+            $existing = DB::connection('central')->table('business_whatsapp_settings')
+                ->where('tenant_id', $tenantId)->first();
+            if ($existing) {
+                DB::connection('central')->table('business_whatsapp_settings')
+                    ->where('id', $existing->id)->update($row);
+            } else {
+                $row += [
+                    'id' => (string) Str::uuid(),
+                    'appointment_duration_minutes' => 30,
+                    'opening_time' => '09:00:00',
+                    'closing_time' => '18:00:00',
+                    'created_at' => $now,
+                ];
+                DB::connection('central')->table('business_whatsapp_settings')->insert($row);
+            }
+
+            return ['data' => [
+                'connected' => true,
+                'phone_number' => $phone['display_phone_number'] ?? null,
+                'connection_type' => 'cloud_api',
+                'connected_at' => $now->toIso8601String(),
+                'tenant_name' => $tenant->name,
+            ]];
+        } catch (Throwable $exception) {
+            if ($exception instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface) {
+                throw $exception;
+            }
+            Log::warning('Configured WhatsApp Cloud API connection failed.', [
+                'tenant_id' => $tenantId,
+                'waba_id' => $wabaId,
+                'phone_number_id' => $phoneNumberId,
+                'exception' => $exception->getMessage(),
+            ]);
+            abort(422, 'Meta could not connect the configured WhatsApp number. Check the token, permissions, and number registration.');
         }
     }
 
