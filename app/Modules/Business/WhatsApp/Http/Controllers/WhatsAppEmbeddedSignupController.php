@@ -26,18 +26,27 @@ class WhatsAppEmbeddedSignupController extends Controller
         $baseReady = filled(config('whatsapp.app_id'))
             && filled(config('whatsapp.app_secret'))
             && filled(config('whatsapp.webhook_verify_token'));
-        $ready = $mode === 'single'
+        $sharedReady = filled(config('whatsapp.shared_number'))
+            && filled(config('whatsapp.waba_id'))
+            && filled(config('whatsapp.phone_number_id'))
+            && filled(config('whatsapp.access_token'))
+            && filled(config('whatsapp.app_id'))
+            && filled(config('whatsapp.app_secret'))
+            && filled(config('whatsapp.webhook_verify_token'));
+        $ready = $mode === 'shared'
+            ? $sharedReady
+            : ($mode === 'single'
             ? $baseReady
                 && filled(config('whatsapp.waba_id'))
                 && filled(config('whatsapp.phone_number_id'))
                 && filled(config('whatsapp.access_token'))
                 && $singleTenantAssigned
-            : $baseReady && filled(config('whatsapp.config_id'));
+                : $baseReady && filled(config('whatsapp.config_id')));
 
         return ['data' => [
-            'mode' => $mode === 'single' ? 'single' : 'embedded_signup',
-            'app_id' => $mode === 'single' ? null : config('whatsapp.app_id'),
-            'config_id' => $mode === 'single' ? null : config('whatsapp.config_id'),
+            'mode' => in_array($mode, ['single', 'shared'], true) ? $mode : 'embedded_signup',
+            'app_id' => in_array($mode, ['single', 'shared'], true) ? null : config('whatsapp.app_id'),
+            'config_id' => in_array($mode, ['single', 'shared'], true) ? null : config('whatsapp.config_id'),
             'graph_api_version' => config('whatsapp.graph_api_version', 'v27.0'),
             'single_tenant_configured' => $mode === 'single' && $singleTenantConfigured,
             'single_tenant_assigned' => $mode === 'single' && $singleTenantAssigned,
@@ -47,6 +56,8 @@ class WhatsAppEmbeddedSignupController extends Controller
 
     public function start(Request $request): array
     {
+        abort_unless(config('whatsapp.mode', 'embedded_signup') === 'embedded_signup', 409,
+            'Meta account onboarding is disabled in shared-number mode.');
         $tenantId = app(TenantContext::class)->id();
         abort_unless($tenantId, 403, 'A salon must be selected.');
         abort_unless($this->config()['data']['ready'], 503, 'WhatsApp Embedded Signup is not configured yet.');
@@ -69,6 +80,8 @@ class WhatsAppEmbeddedSignupController extends Controller
 
     public function connect(Request $request): array
     {
+        abort_unless(config('whatsapp.mode', 'embedded_signup') !== 'shared', 409,
+            'Salons use the platform shared WhatsApp number in this mode.');
         if (config('whatsapp.mode', 'embedded_signup') === 'single') {
             return $this->connectConfiguredAccount();
         }
@@ -300,6 +313,14 @@ class WhatsAppEmbeddedSignupController extends Controller
     public function disconnect(): array
     {
         $tenantId = app(TenantContext::class)->id();
+        if (config('whatsapp.mode') === 'shared') {
+            DB::connection('central')->table('business_whatsapp_settings')->where('tenant_id', $tenantId)->update([
+                'enabled' => false,
+                'updated_at' => now(),
+            ]);
+
+            return ['data' => ['disconnected' => true, 'shared_number_unchanged' => true]];
+        }
         DB::connection('central')->table('business_whatsapp_settings')->where('tenant_id', $tenantId)->update([
             'enabled' => false,
             'connection_status' => 'disconnected',
@@ -315,6 +336,25 @@ class WhatsAppEmbeddedSignupController extends Controller
         $tenantId = app(TenantContext::class)->id();
         $settings = DB::connection('central')->table('business_whatsapp_settings')
             ->where('tenant_id', $tenantId)->first();
+
+        if (config('whatsapp.mode') === 'shared') {
+            $connected = filled(config('whatsapp.shared_number'))
+                && filled(config('whatsapp.phone_number_id'))
+                && filled(config('whatsapp.waba_id'))
+                && filled(config('whatsapp.access_token'))
+                && $settings?->connection_status === 'connected';
+
+            return ['data' => [
+                'connected' => (bool) $connected,
+                'connection_status' => $connected ? 'connected' : 'disconnected',
+                'connection_type' => 'shared_platform',
+                'phone_number' => $settings?->phone_number,
+                'phone_number_id' => config('whatsapp.phone_number_id'),
+                'webhook_subscribed' => (bool) ($settings?->is_webhook_subscribed ?? false),
+                'token_expires_at' => null,
+                'connected_at' => $settings?->connected_at,
+            ]];
+        }
 
         return ['data' => [
             'connected' => $this->currentStatus($settings) === 'connected' && filled($settings?->access_token),

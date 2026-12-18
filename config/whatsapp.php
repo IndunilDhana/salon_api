@@ -1,7 +1,7 @@
 <?php
 
 return [
-    'mode' => env('WHATSAPP_MODE', 'embedded_signup'),
+    'mode' => env('WHATSAPP_MODE', 'shared'),
     'app_id' => env('WHATSAPP_APP_ID', '2069766943740525'),
     'app_secret' => env('WHATSAPP_APP_SECRET'),
     'config_id' => env('WHATSAPP_CONFIG_ID'),
@@ -11,4 +11,5 @@ return [
     'phone_number_id' => env('WHATSAPP_PHONE_NUMBER_ID'),
     'access_token' => env('WHATSAPP_ACCESS_TOKEN'),
     'single_tenant_slug' => env('WHATSAPP_SINGLE_TENANT_SLUG'),
+    'shared_number' => env('WHATSAPP_SHARED_NUMBER'),
 ];

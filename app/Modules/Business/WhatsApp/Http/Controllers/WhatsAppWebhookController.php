@@ -56,6 +56,22 @@ class WhatsAppWebhookController extends Controller
                     }
                     continue;
                 }
+                if (config('whatsapp.mode') === 'shared') {
+                    if ($phoneNumberId !== (string) config('whatsapp.phone_number_id')) {
+                        continue;
+                    }
+                    foreach (($value['messages'] ?? []) as $message) {
+                        try {
+                            $this->handleSharedMessage($message, $value, $phoneNumberId);
+                        } catch (Throwable $exception) {
+                            Log::error('Shared WhatsApp appointment message failed.', [
+                                'message_id' => $message['id'] ?? null,
+                                'exception' => $exception->getMessage(),
+                            ]);
+                        }
+                    }
+                    continue;
+                }
                 $settings = DB::connection('central')->table('business_whatsapp_settings')
                     ->where('phone_number_id', $phoneNumberId)->first();
                 if (! $settings) {
@@ -93,19 +109,21 @@ class WhatsAppWebhookController extends Controller
         return response()->json(['received' => true]);
     }
 
-    private function handleMessage(array $message, array $value, object $settings): void
+    private function handleMessage(array $message, array $value, object $settings, bool $eventAlreadyClaimed = false): void
     {
         $messageId = (string) ($message['id'] ?? '');
         $customerWaId = (string) ($message['from'] ?? '');
         if ($messageId === '' || $customerWaId === '') {
             return;
         }
-        $inserted = DB::connection('central')->table('whatsapp_booking_webhook_events')->insertOrIgnore([
-            'message_id' => $messageId,
-            'processed_at' => now(),
-        ]);
-        if (! $inserted) {
-            return;
+        if (! $eventAlreadyClaimed) {
+            $inserted = DB::connection('central')->table('whatsapp_booking_webhook_events')->insertOrIgnore([
+                'message_id' => $messageId,
+                'processed_at' => now(),
+            ]);
+            if (! $inserted) {
+                return;
+            }
         }
 
         $text = trim((string) (
@@ -308,6 +326,191 @@ class WhatsAppWebhookController extends Controller
         $this->sendText($settings, $customerWaId, 'Let’s start again. Send BOOK to make an appointment. නැවත ආරම්භ කිරීමට BOOK යවන්න.');
     }
 
+    private function handleSharedMessage(array $message, array $value, string $phoneNumberId): void
+    {
+        $messageId = (string) ($message['id'] ?? '');
+        $customerWaId = (string) ($message['from'] ?? '');
+        if ($messageId === '' || $customerWaId === '') {
+            return;
+        }
+        $inserted = DB::connection('central')->table('whatsapp_booking_webhook_events')->insertOrIgnore([
+            'message_id' => $messageId,
+            'processed_at' => now(),
+        ]);
+        if (! $inserted) {
+            return;
+        }
+
+        $settingsTable = DB::connection('central')->table('business_whatsapp_settings');
+        $messageText = trim((string) (
+            data_get($message, 'text.body')
+            ?? data_get($message, 'interactive.button_reply.title')
+            ?? data_get($message, 'interactive.list_reply.title')
+            ?? ''
+        ));
+        $profileName = (string) (data_get($value, 'contacts.0.profile.name') ?: 'WhatsApp customer');
+        $transport = (object) [
+            'tenant_id' => null,
+            'phone_number_id' => $phoneNumberId,
+            'access_token' => null,
+            'appointment_duration_minutes' => 30,
+            'opening_time' => '09:00:00',
+            'closing_time' => '18:00:00',
+        ];
+
+        if ($messageText === '') {
+            $this->sendText($transport, $customerWaId, 'Please send a text message. To book, open your salon\'s WhatsApp link or send its Shop Code (for example, SLN-1042).');
+            return;
+        }
+
+        if (preg_match('/^(?:SHOP\s*CODE\s*[:\-]?\s*)?(SLN-[A-Z0-9]{4,12})$/i', $messageText, $matches)) {
+            $shopCode = strtoupper($matches[1]);
+            $salonSettings = $settingsTable->where('shop_code', $shopCode)->first();
+            if (! $salonSettings) {
+                $this->sendText($transport, $customerWaId, 'That Shop Code was not found. Check the code from the salon and send it again.');
+                return;
+            }
+
+            $this->selectSalon($phoneNumberId, $customerWaId, $salonSettings, $shopCode);
+            $settings = $this->sharedTransportSettings($salonSettings, $phoneNumberId);
+            $tenant = Tenant::find($salonSettings->tenant_id);
+            if (! $salonSettings->enabled || ! $tenant || $tenant->status !== 'active') {
+                $this->sendText($settings, $customerWaId, 'This salon is not accepting WhatsApp bookings right now. Please contact the salon directly.');
+                return;
+            }
+            $summary = app(SubscriptionReaderInterface::class)->summary($tenant->subscription);
+            if (! $summary || ! $summary['access_allowed'] || ! in_array('appointments', $summary['features'], true)) {
+                $this->sendText($settings, $customerWaId, 'Online appointments are temporarily unavailable. Please contact the salon directly.');
+                return;
+            }
+
+            $this->startSharedBooking($settings, $customerWaId, $profileName, $tenant->name);
+            return;
+        }
+
+        $context = DB::connection('central')->table('whatsapp_booking_customer_contexts')
+            ->where('phone_number_id', $phoneNumberId)->where('customer_wa_id', $customerWaId)->first();
+        $activeTenantId = $context?->active_tenant_id;
+        $salonSettings = $activeTenantId
+            ? $settingsTable->where('tenant_id', $activeTenantId)->first()
+            : null;
+        if (! $context || ! $salonSettings) {
+            $this->sendText($transport, $customerWaId, 'Welcome! To book an appointment, open your salon\'s WhatsApp link or send its Shop Code (for example, SLN-1042).');
+            return;
+        }
+
+        $settings = $this->sharedTransportSettings($salonSettings, $phoneNumberId);
+        $activeTenant = Tenant::find($activeTenantId);
+        if (! $activeTenant) {
+            DB::connection('central')->table('whatsapp_booking_customer_contexts')->where('id', $context->id)->delete();
+            $this->sendText($transport, $customerWaId, 'That salon is no longer available. Send a valid Shop Code to choose another salon.');
+            return;
+        }
+        DB::connection('central')->table('business_whatsapp_settings')->where('tenant_id', $activeTenantId)->update([
+            'last_webhook_received_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $conversation = DB::connection('central')->table('whatsapp_booking_conversations')
+            ->where('phone_number_id', $phoneNumberId)->where('customer_wa_id', $customerWaId)->first();
+        if ($conversation && CarbonImmutable::parse($conversation->expires_at)->isPast()) {
+            DB::connection('central')->table('whatsapp_booking_conversations')->where('id', $conversation->id)->delete();
+            $conversation = null;
+        }
+
+        if (! $salonSettings->enabled || $activeTenant->status !== 'active') {
+            if ($conversation) {
+                DB::connection('central')->table('whatsapp_booking_conversations')->where('id', $conversation->id)->delete();
+            }
+            $this->sendText($settings, $customerWaId, 'This salon is not accepting WhatsApp bookings right now. Send a new Shop Code to switch salons.');
+            return;
+        }
+
+        if ($conversation?->step === 'salon_confirm') {
+            if (in_array(Str::lower($messageText), ['1', 'yes', 'y'], true)) {
+                DB::connection('central')->table('whatsapp_booking_conversations')->where('id', $conversation->id)->delete();
+                $this->startSharedBooking($settings, $customerWaId, $profileName, $activeTenant->name);
+                return;
+            }
+            if (in_array(Str::lower($messageText), ['cancel', 'stop', 'no', '2'], true)) {
+                DB::connection('central')->table('whatsapp_booking_conversations')->where('id', $conversation->id)->delete();
+                $this->sendText($settings, $customerWaId, 'Okay. Send a new Shop Code whenever you want to book with a different salon.');
+                return;
+            }
+            $this->sendText($settings, $customerWaId, "Welcome back! Do you want to book with {$activeTenant?->name} again? Reply 1 for Yes, or send a new Shop Code to switch salons.");
+            return;
+        }
+
+        if ($conversation) {
+            $this->handleMessage($message, $value, $settings, true);
+            return;
+        }
+
+        $this->saveConversation($settings, $customerWaId, 'salon_confirm', ['customer_name' => $profileName]);
+        $this->sendText($settings, $customerWaId, "Welcome back! Do you want to book with {$activeTenant->name} again? Reply 1 for Yes, or send a new Shop Code to switch salons.");
+    }
+
+    private function selectSalon(string $phoneNumberId, string $customerWaId, object $salonSettings, string $shopCode): void
+    {
+        DB::connection('central')->transaction(function () use ($phoneNumberId, $customerWaId, $salonSettings, $shopCode) {
+            $contexts = DB::connection('central')->table('whatsapp_booking_customer_contexts');
+            $context = $contexts->where('phone_number_id', $phoneNumberId)
+                ->where('customer_wa_id', $customerWaId)->lockForUpdate()->first();
+            $fromTenantId = $context?->active_tenant_id;
+            $toTenantId = (string) $salonSettings->tenant_id;
+            $action = $fromTenantId && (string) $fromTenantId !== $toTenantId ? 'switched' : 'selected';
+            DB::connection('central')->table('whatsapp_booking_salon_switch_history')->insert([
+                'id' => (string) Str::uuid(),
+                'phone_number_id' => $phoneNumberId,
+                'customer_wa_id' => $customerWaId,
+                'from_tenant_id' => $fromTenantId,
+                'to_tenant_id' => $toTenantId,
+                'shop_code' => $shopCode,
+                'action' => $action,
+                'created_at' => now(),
+            ]);
+            $contextValues = [
+                'active_tenant_id' => $toTenantId,
+                'last_interacted_at' => now(),
+                'updated_at' => now(),
+            ];
+            if ($context) {
+                $contexts->where('id', $context->id)->update($contextValues);
+            } else {
+                $contexts->insert($contextValues + [
+                    'phone_number_id' => $phoneNumberId,
+                    'customer_wa_id' => $customerWaId,
+                    'created_at' => now(),
+                ]);
+            }
+            DB::connection('central')->table('business_whatsapp_settings')->where('id', $salonSettings->id)->update([
+                'last_webhook_received_at' => now(),
+                'updated_at' => now(),
+            ]);
+            DB::connection('central')->table('whatsapp_booking_conversations')
+                ->where('phone_number_id', $phoneNumberId)->where('customer_wa_id', $customerWaId)->delete();
+        });
+    }
+
+    private function sharedTransportSettings(object $salonSettings, string $phoneNumberId): object
+    {
+        return (object) [
+            'tenant_id' => $salonSettings->tenant_id,
+            'phone_number_id' => $phoneNumberId,
+            'access_token' => null,
+            'appointment_duration_minutes' => $salonSettings->appointment_duration_minutes,
+            'opening_time' => $salonSettings->opening_time,
+            'closing_time' => $salonSettings->closing_time,
+            'enabled' => $salonSettings->enabled,
+        ];
+    }
+
+    private function startSharedBooking(object $settings, string $customerWaId, string $profileName, string $salonName): void
+    {
+        $booking = ['customer_name' => mb_substr($profileName, 0, 100)];
+        $this->saveConversation($settings, $customerWaId, 'language', $booking);
+        $this->sendText($settings, $customerWaId, "Welcome to {$salonName}! Choose a language / Sinhala භාෂාව තෝරන්න:\n1. English\n2. Sinhala සිංහල");
+    }
+
     private function createAppointment(Tenant $tenant, object $settings, array $booking): ?array
     {
         $timezone = $tenant->timezone ?: 'UTC';
@@ -384,14 +587,17 @@ class WhatsAppWebhookController extends Controller
     private function sendText(object $settings, string $to, string $body): void
     {
         try {
-            $token = Crypt::decryptString($settings->access_token);
+            $token = config('whatsapp.mode') === 'shared'
+                ? (string) config('whatsapp.access_token')
+                : Crypt::decryptString($settings->access_token);
             $response = Http::withToken($token)->acceptJson()->timeout(12)->post(
                 'https://graph.facebook.com/' . config('whatsapp.graph_api_version') . '/' . $settings->phone_number_id . '/messages',
                 ['messaging_product' => 'whatsapp', 'to' => $to, 'type' => 'text', 'text' => ['preview_url' => false, 'body' => mb_substr($body, 0, 4000)]]
             );
             if (! $response->successful()) {
                 Log::warning('WhatsApp message send failed.', ['status' => $response->status(), 'response' => $response->json()]);
-                if ($response->status() === 401 || (int) data_get($response->json(), 'error.code') === 190) {
+                if (config('whatsapp.mode') !== 'shared'
+                    && ($response->status() === 401 || (int) data_get($response->json(), 'error.code') === 190)) {
                     DB::connection('central')->table('business_whatsapp_settings')
                         ->where('phone_number_id', $settings->phone_number_id)->update([
                             'enabled' => false,
