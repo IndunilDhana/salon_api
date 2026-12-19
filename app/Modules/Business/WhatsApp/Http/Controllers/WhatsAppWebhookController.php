@@ -179,7 +179,7 @@ class WhatsAppWebhookController extends Controller
 
         if ($step === 'language') {
             if (! in_array($text, ['1', '2'], true)) {
-                $this->sendText($settings, $customerWaId, 'Reply 1 for English or 2 for Sinhala. ඉංග්‍රීසි සඳහා 1 හෝ සිංහල සඳහා 2 යවන්න.');
+                $this->sendText($settings, $customerWaId, "Welcome to {$tenant->name}! Choose a language / භාෂාව තෝරන්න:\n1. English\n2. සිංහල");
                 return;
             }
             $booking['language'] = $text === '2' ? 'si' : 'en';
@@ -508,7 +508,7 @@ class WhatsAppWebhookController extends Controller
     {
         $booking = ['customer_name' => mb_substr($profileName, 0, 100)];
         $this->saveConversation($settings, $customerWaId, 'language', $booking);
-        $this->sendText($settings, $customerWaId, "Welcome to {$salonName}! Choose a language / Sinhala භාෂාව තෝරන්න:\n1. English\n2. Sinhala සිංහල");
+        $this->sendText($settings, $customerWaId, "Welcome to {$salonName}! Choose a language / භාෂාව තෝරන්න:\n1. English\n2. සිංහල");
     }
 
     private function createAppointment(Tenant $tenant, object $settings, array $booking): ?array
